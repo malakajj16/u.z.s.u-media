@@ -1,0 +1,210 @@
+rules_version = '2';
+
+// ================================================================
+//  قواعد أمان Firestore — نظام إدارة الإعلام والتواصل
+//  الاتحاد العام لطلبة جامعة الزاوية
+//
+//  هذه القواعد هي "الخادم" الحقيقي للصلاحيات: حتى لو عدّل أحد كود
+//  الواجهة من المتصفح، Firebase يرفض أي عملية لا تسمح بها القواعد.
+//  الأدوار: superadmin (المديرة) — admin (مشرف) — member (عضو)
+// ================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- دوال مساعدة ----------
+    function signedIn() { return request.auth != null; }
+    function userPath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(userPath(request.auth.uid)); }
+
+    // الحساب موجود وغير موقوف
+    function isActive() { return hasProfile() && me().get('disabled', false) != true; }
+    function isSuper() { return isActive() && me().role == 'superadmin'; }
+    function isAdmin() { return isActive() && me().role == 'admin'; }
+    function isStaff() { return isActive() && me().role in ['superadmin', 'admin']; }
+
+    // صلاحية مخصّصة للمشرف (المديرة تملك كل الصلاحيات)
+    function perm(p) {
+      return isSuper() || (isAdmin() && me().get('perms', {}).get(p, false) == true);
+    }
+    // نطاق القسم للمشرف: فارغ = كل الأقسام
+    function deptOk(d) {
+      return isSuper() || me().get('perms', {}).get('taskDept', '') == '' || me().get('perms', {}).get('taskDept', '') == d;
+    }
+    function onlyKeys(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function byMe() { return request.resource.data.byId == request.auth.uid; }
+    function stampedNow() { return request.resource.data.createdAt == request.time; }
+
+    function bootstrapPath() { return /databases/$(database)/documents/meta/bootstrap; }
+    // الإعداد الأول: أول حساب يُنشئ meta/bootstrap يصبح المديرة (مرة واحدة فقط)
+    function isBootstrapping() {
+      return signedIn()
+        && !exists(bootstrapPath())
+        && getAfter(bootstrapPath()).data.superadminUid == request.auth.uid;
+    }
+
+    // ---------- الإعداد الأول ----------
+    match /meta/bootstrap {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.superadminUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ---------- الهوية العامة (الاسم والشعار لصفحة الدخول) ----------
+    match /public/{id} {
+      allow read: if true;
+      allow write: if isSuper();
+    }
+
+    // ---------- إعدادات النظام (النقاط والحدود والشروط) ----------
+    match /settings/{id} {
+      allow read: if isActive();
+      allow write: if isSuper();
+    }
+
+    // ---------- ربط اسم المستخدم بالبريد (لتسجيل الدخول باسم المستخدم) ----------
+    match /usernames/{name} {
+      allow get: if true;           // قراءة اسم واحد فقط عند الدخول
+      allow list: if false;         // ممنوع سرد كل الأسماء
+      allow create: if isSuper()
+        || (isBootstrapping() && request.resource.data.uid == request.auth.uid);
+      allow update, delete: if isSuper();
+    }
+
+    // ---------- الأعضاء ----------
+    match /users/{uid} {
+      // كل مستخدم يقرأ ملفه (حتى لو كان موقوفاً ليظهر له السبب)، والإدارة تقرأ الجميع
+      allow read: if isStaff() || (signedIn() && request.auth.uid == uid);
+
+      allow create: if
+        (isSuper() && request.resource.data.role in ['admin', 'member'])
+        || (request.auth.uid == uid && isBootstrapping() && request.resource.data.role == 'superadmin');
+
+      allow update: if
+        // المديرة: كل شيء، ولا يمكن إنشاء مديرة ثانية أو تخفيض دورها
+        (isSuper() && (
+            (request.auth.uid == uid && request.resource.data.role == 'superadmin')
+         || (request.auth.uid != uid && resource.data.role != 'superadmin'
+             && request.resource.data.role in ['admin', 'member'])))
+        // المشرف: النقاط + وضع العضو تحت المراقبة فقط، ولا يلمس حساب المديرة
+        || (isAdmin() && resource.data.role != 'superadmin' && request.auth.uid != uid
+            && onlyKeys(['points', 'status', 'prevStatus', 'statusChangedAt'])
+            && (request.resource.data.status == resource.data.status || request.resource.data.status == 'watch')
+            && (perm('points') || perm('review') || perm('attendance')))
+        // العضو: صورته ووسيلة تواصله فقط
+        || (isActive() && request.auth.uid == uid && onlyKeys(['photoURL', 'contact', 'lastSeen']));
+
+      allow delete: if isSuper() && resource.data.role != 'superadmin';
+    }
+
+    // ---------- المهام ----------
+    match /tasks/{id} {
+      allow read: if isStaff() || (isActive() && resource.data.assigneeId == request.auth.uid);
+      allow create: if perm('tasks') && deptOk(request.resource.data.department)
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if
+        // إدارة المهام: التعديل دون تحويلها إلى "مكتملة" (الاعتماد له فرع خاص)
+        (perm('tasks') && deptOk(resource.data.department) && deptOk(request.resource.data.department)
+            && (request.resource.data.status != 'done' || resource.data.status == 'done'))
+        // الاعتماد: لا يعتمد المشرف مهمته بنفسه
+        || (perm('review') && deptOk(resource.data.department)
+            && (isSuper() || resource.data.assigneeId != request.auth.uid)
+            && onlyKeys(['status', 'reviewNote', 'approvedBy', 'approvedByName', 'approvedAt', 'awardedPoints', 'updatedAt', 'history']))
+        // العضو المسؤول: يبدأ التنفيذ أو يرسل للمراجعة فقط
+        || (isActive() && resource.data.assigneeId == request.auth.uid
+            && onlyKeys(['status', 'submissionNote', 'submissionLinks', 'submittedAt', 'startedAt', 'updatedAt', 'history'])
+            && resource.data.status in ['new', 'progress', 'returned']
+            && request.resource.data.status in ['progress', 'review']
+            && (request.resource.data.status != 'review' || request.resource.data.submittedAt == request.time));
+      allow delete: if perm('tasks') && deptOk(resource.data.department);
+    }
+
+    // ---------- الاجتماعات (للإدارة فقط) ----------
+    match /meetings/{id} {
+      allow read: if isStaff();
+      allow write: if perm('attendance');
+    }
+
+    // ---------- سجل الحضور: مستند لكل عضو في كل اجتماع ----------
+    // المشرف لا يسجّل حضوره بنفسه
+    match /attendance/{id} {
+      allow read: if isStaff() || (isActive() && resource.data.userId == request.auth.uid);
+      allow create: if perm('attendance')
+        && (isSuper() || request.resource.data.userId != request.auth.uid || request.resource.data.status == 'pending');
+      allow update: if perm('attendance')
+        && (isSuper() || resource.data.userId != request.auth.uid || request.resource.data.status == resource.data.status);
+      allow delete: if perm('attendance')
+        && (isSuper() || resource.data.userId != request.auth.uid || resource.data.status == 'pending');
+    }
+
+    // ---------- سجل النقاط (لا يُعدَّل ولا يُحذف أبداً) ----------
+    match /pointsLog/{id} {
+      allow read: if isStaff() || (isActive() && resource.data.userId == request.auth.uid);
+      allow create: if (perm('points') || perm('review') || perm('attendance')) && byMe() && stampedNow()
+        && (isSuper() || request.resource.data.userId != request.auth.uid);   // لا أحد يمنح نفسه نقاطاً
+      allow update, delete: if false;
+    }
+
+    // ---------- التقييمات ----------
+    match /evaluations/{id} {
+      allow read: if isStaff() || (isActive() && resource.data.userId == request.auth.uid);
+      allow create: if perm('evaluate') && byMe() && (isSuper() || request.resource.data.userId != request.auth.uid);
+      allow update, delete: if isSuper();
+    }
+
+    // ---------- الملاحظات والتقارير ----------
+    match /notes/{id} {
+      allow read: if isStaff()
+        || (isActive() && resource.data.userId == request.auth.uid && resource.data.visibleToMember == true);
+      allow create: if perm('notes') && byMe() && (isSuper() || request.resource.data.userId != request.auth.uid);
+      allow update, delete: if isSuper() || (perm('notes') && resource.data.byId == request.auth.uid);
+    }
+
+    // ---------- القرارات الإدارية والإنذارات (المديرة فقط) ----------
+    match /decisions/{id} {
+      allow read: if isStaff() || (isActive() && resource.data.userId == request.auth.uid);
+      allow create: if isSuper() && byMe() && stampedNow();
+      allow update, delete: if false;
+    }
+
+    // ---------- الحالات التي تحتاج مراجعة المديرة ----------
+    match /alerts/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff();
+      allow update, delete: if isSuper();
+    }
+
+    // ---------- الإشعارات ----------
+    match /notifications/{id} {
+      allow read: if isActive() && resource.data.userId == request.auth.uid;
+      allow create: if isStaff()
+        || (isActive() && request.resource.data.userId == request.auth.uid)
+        || (isActive() && request.resource.data.type == 'task_submitted'
+            && get(userPath(request.resource.data.userId)).data.role in ['superadmin', 'admin']);
+      allow update: if isActive() && resource.data.userId == request.auth.uid && onlyKeys(['read']);
+      allow delete: if isActive() && resource.data.userId == request.auth.uid;
+    }
+
+    // ---------- سجل العمليات الإدارية (للمديرة فقط، لا يُعدَّل ولا يُحذف) ----------
+    match /logs/{id} {
+      allow read: if isSuper();
+      allow create: if isActive() && byMe() && stampedNow();
+      allow update, delete: if false;
+    }
+
+    // ---------- سجل محاولات الدخول ----------
+    match /loginLogs/{id} {
+      allow read: if isSuper();
+      allow create: if request.resource.data.keys().hasOnly(['identifier', 'success', 'uid', 'createdAt', 'ua'])
+        && request.resource.data.identifier is string && request.resource.data.identifier.size() <= 120
+        && request.resource.data.success is bool
+        && request.resource.data.ua is string && request.resource.data.ua.size() <= 300
+        && stampedNow();
+      allow update, delete: if false;
+    }
+  }
+}
